@@ -66,6 +66,7 @@ std::vector<float> GetWindow(int size, int fade_size) {
 
 Inference::Inference(const std::string& model_path, const InferenceOptions& options) {
     model_ = std::make_unique<BSRoformer>();
+    model_->SetTileRows(options.tile_rows);
     model_->Initialize(model_path, options.n_threads, options.force_cpu);
 }
 
@@ -412,6 +413,8 @@ void Inference::RunInference(std::shared_ptr<ChunkState> state) {
 
     // 4. Host -> Device
     ggml_backend_tensor_set(graph->input_tensor, state->stft_flattened.data(), 0, input_bytes);
+    // the input now lives in the graph; drop the host copy (about 35 MB for 11 s of audio)
+    std::vector<float>().swap(state->stft_flattened);
     ggml_backend_tensor_set(graph->pos_time, graph->pos_time_data.data(), 0, pos_time_bytes);
     ggml_backend_tensor_set(graph->pos_freq, graph->pos_freq_data.data(), 0, pos_freq_bytes);
 

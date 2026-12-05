@@ -28,6 +28,10 @@ public:
 
     // Initialize model from GGUF file. n_threads: CPU backend threads (0 = all hardware threads).
     void Initialize(const std::string& model_path, int n_threads = 0, bool force_cpu = false);
+
+    // Rows per transformer tile for graphs built from now on (0 = no tiling). See "Row tiling" in model.cpp.
+    void SetTileRows(int rows) { tile_rows_ = rows < 0 ? 0 : rows; }
+    int GetTileRows() const { return tile_rows_; }
     
     // ========== Accessors for weights and config ==========
     
@@ -157,6 +161,8 @@ private:
     bool transformer_norm_output_ = true;    // MelBand=true, BS=false
     int mlp_num_layers_ = 3;                 // Detected from weights (BS=2 for depth=2)
     int sample_rate_ = 44100;
+
+    int tile_rows_ = 8192;
 
     // Inference defaults
     int default_chunk_size_ = 352800;

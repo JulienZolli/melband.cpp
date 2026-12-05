@@ -21,6 +21,9 @@ struct InferenceOptions {
     int n_threads = 0;
     // Use the CPU backend even when a GPU backend is available (same as BSR_FORCE_CPU=1).
     bool force_cpu = false;
+    // Rows per transformer tile. Smaller tiles use less memory and give the same output; 0 disables tiling.
+    // 8192 keeps the compute buffer of an 11 s window under 200 MiB; below 4096 rows the CPU runs slower.
+    int tile_rows = 8192;
 };
 
 class Inference {

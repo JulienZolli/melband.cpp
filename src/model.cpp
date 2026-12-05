@@ -59,29 +59,6 @@ void SetTensorName(ggml_tensor* tensor, const std::string& name) {
     }
 }
 
-ggml_tensor* ConcatBalancedRange(ggml_context* ctx,
-                                 const std::vector<ggml_tensor*>& tensors,
-                                 size_t begin,
-                                 size_t end,
-                                 int dim) {
-    if (begin >= end) {
-        return nullptr;
-    }
-    if (end - begin == 1) {
-        return tensors[begin];
-    }
-
-    size_t mid = begin + (end - begin) / 2;
-    ggml_tensor* left = ConcatBalancedRange(ctx, tensors, begin, mid, dim);
-    ggml_tensor* right = ConcatBalancedRange(ctx, tensors, mid, end, dim);
-    return ggml_concat(ctx, left, right, dim);
-}
-
-ggml_tensor* ConcatBalanced(ggml_context* ctx,
-                            const std::vector<ggml_tensor*>& tensors,
-                            int dim) {
-    return ConcatBalancedRange(ctx, tensors, 0, tensors.size(), dim);
-}
 }
 
 BSRoformer::BSRoformer() {
@@ -323,6 +300,21 @@ int BSRoformer::GetTotalDimInput() const {
 
 // ========== Graph Building Functions ==========
 
+// Row tiling. The time transformer is independent from one band to the next, and the frequency transformer from one
+// frame to the next. Each one therefore runs on tiles of about tile_rows_ rows (like the ubatch of llama.cpp), and all
+// tiles reuse the same region of the compute buffer instead of holding activations for every row at once. The residual
+// stream [D, F, T] is a single tensor that each tile overwrites in place (ggml_cpy into a view: a tile only reads and
+// writes its own bands or frames). Nodes run in the order they are expanded into the graph, which is construction order.
+// Band split and mask estimator outputs are written the same way, into one output tensor instead of a ggml_concat tree.
+// Per-row arithmetic is unchanged, so the output does not depend on the tile size (checked by test_tiling).
+namespace {
+// Tile size in sequences of `unit_rows` rows each (bands of T frames, frames of F bands): at least 1, at most `count`.
+int TileCount(int tile_rows, int unit_rows, int count) {
+    if (tile_rows <= 0) return count;
+    return std::max(1, std::min(count, tile_rows / std::max(1, unit_rows)));
+}
+}
+
 ggml_tensor* BSRoformer::BuildBandSplitGraph(
     ggml_context* ctx,
     ggml_tensor* input,
@@ -330,61 +322,51 @@ ggml_tensor* BSRoformer::BuildBandSplitGraph(
     int n_frames,
     int batch
 ) {
-    // Following test_10_full_model.cpp implementation
     // Input: [total_dim_input, n_frames, batch]
     // Output: [dim, num_bands, n_frames, batch]
-    
     std::vector<int> dim_inputs = GetDimInputs();
-    
-    std::vector<ggml_tensor*> projected_bands;
-    projected_bands.reserve(num_bands_);
-    
+
+    ggml_tensor* out = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim_, num_bands_, n_frames, batch);
+    SetTensorName(out, "band_split.out");
+
     size_t offset_elements = 0;
     for (int i = 0; i < num_bands_; ++i) {
         int dim_in = dim_inputs[i];
-        
-        // View for this band's input
+
         ggml_tensor* band_input = ggml_view_3d(ctx, input,
                                                dim_in, n_frames, batch,
                                                input->nb[1], input->nb[2],
                                                offset_elements * sizeof(float));
-        
-        // Get RMSNorm gamma weight
-        // band_split.{i}.norm.weight
+
         std::string gamma_name = "band_split." + std::to_string(i) + ".norm.weight";
         ggml_tensor* gamma = GetWeight(gamma_name);
         if (!gamma) {
             std::cerr << "Missing weight: " << gamma_name << std::endl;
             return nullptr;
         }
-        
-        // RMSNorm
+
         ggml_tensor* normed = ggml_rms_norm(ctx, band_input, 1e-12f);
         normed = ggml_mul(ctx, normed, gamma);
-        
-        // Get Linear weight and bias
-        // band_split.{i}.linear.weight
+
         std::string w_name = "band_split." + std::to_string(i) + ".linear.weight";
         std::string b_name = "band_split." + std::to_string(i) + ".linear.bias";
         ggml_tensor* weight = GetWeight(w_name);
         ggml_tensor* bias = GetWeight(b_name);
-        
         if (!weight || !bias) {
             std::cerr << "Missing weight: " << w_name << " or " << b_name << std::endl;
             return nullptr;
         }
-        
-        // Linear projection
+
         ggml_tensor* projected = ggml_mul_mat(ctx, weight, normed);
-        projected = ggml_add(ctx, projected, bias);
-        
-        ggml_tensor* projected_band = ggml_reshape_4d(ctx, projected, dim_, 1, n_frames, batch);
-        projected_bands.push_back(projected_band);
-        
+        projected = ggml_add(ctx, projected, bias);  // [dim, n_frames, batch]
+
+        ggml_tensor* dst = ggml_view_3d(ctx, out, dim_, n_frames, batch, out->nb[2], out->nb[3], i * out->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, projected, dst));
+
         offset_elements += dim_in;
     }
-    
-    return ConcatBalanced(ctx, projected_bands, 1);
+
+    return out;
 }
 
 ggml_tensor* BSRoformer::BuildTransformersGraph(
@@ -396,9 +378,7 @@ ggml_tensor* BSRoformer::BuildTransformersGraph(
     int n_frames,
     int batch
 ) {
-    // Following test_10_full_model.cpp implementation
-    // Input: [dim, num_bands, n_frames, batch]
-    
+    // Input: [D, F, T, B], overwritten in place layer after layer (see "Row tiling" above). B must be 1.
     const int D = dim_;
     const int F = num_bands_;
     const int T = n_frames;
@@ -406,352 +386,159 @@ ggml_tensor* BSRoformer::BuildTransformersGraph(
     const int HEADS = heads_;
     const int DIM_HEAD = dim_head_;
     const int DIM_INNER = HEADS * DIM_HEAD;
-    
-    ggml_tensor* x = input;
-    std::vector<ggml_tensor*> skip_outputs;
-    
-    for (int layer = 0; layer < depth_; ++layer) {
-        if (skip_connection_) {
-            for (ggml_tensor* s : skip_outputs) {
-                x = ggml_add(ctx, x, s);
-            }
+    const float scale = 1.0f / sqrtf(static_cast<float>(DIM_HEAD));
+    if (B != 1) { std::cerr << "BuildTransformersGraph: batch must be 1, got " << B << "\n"; return nullptr; }
+
+    ggml_tensor* x = input;  // allocated tensor (band split output), never a view
+
+    // One attention + feed-forward block over `nseq` sequences of `seq` rows: xin is [D, seq, nseq] with contiguous rows.
+    // `pos`: RoPE positions (i % seq), at least seq * nseq entries. Returns [D, seq, nseq].
+    auto block = [&](ggml_tensor* xin, int seq, int nseq, ggml_tensor* pos, const std::string& attn_prefix,
+                     const std::string& ff_prefix, const std::string& norm_name, const std::string& tag) -> ggml_tensor* {
+        ggml_tensor* attn_norm_w = GetWeight(attn_prefix + "_norm.weight");
+        ggml_tensor* qkv_w = GetWeight(attn_prefix + "_qkv.weight");
+        ggml_tensor* gate_w = GetWeight(attn_prefix + "_gate.weight");
+        ggml_tensor* gate_b = GetWeight(attn_prefix + "_gate.bias");
+        ggml_tensor* attn_out_w = GetWeight(attn_prefix + "_out.weight");
+        ggml_tensor* ff_norm_w = GetWeight(ff_prefix + "_norm.weight");
+        ggml_tensor* ff_in_w = GetWeight(ff_prefix + "_in.weight");
+        ggml_tensor* ff_in_b = GetWeight(ff_prefix + "_in.bias");
+        ggml_tensor* ff_out_w = GetWeight(ff_prefix + "_out.weight");
+        ggml_tensor* ff_out_b = GetWeight(ff_prefix + "_out.bias");
+        if (!attn_norm_w || !qkv_w || !gate_w || !gate_b || !attn_out_w || !ff_norm_w || !ff_in_w || !ff_in_b || !ff_out_w || !ff_out_b) {
+            std::cerr << "Missing weights for " << attn_prefix << " / " << ff_prefix << "\n";
+            return nullptr;
         }
-        // ========== TIME TRANSFORMER ==========
-        // Permute: [D, F, T, B] -> [D, T, F, B]
-        x = ggml_permute(ctx, x, 0, 2, 1, 3);
-        // Required before reshape: removing this CONT makes ggml_reshape_3d assert
-        // on non-contiguous input in CUDA CTest (test_component_layers/test_inference).
-        x = ggml_cont(ctx, x);
-        
-        int fb = F * B;
-        ggml_tensor* x_packed = ggml_reshape_3d(ctx, x, D, T, fb);
-        
-        std::string time_prefix = "blk." + std::to_string(layer) + ".time_attn";
-        std::string time_ff_prefix = "blk." + std::to_string(layer) + ".time_ff";
-        
-        // Attention Block
-        // blk.{l}.time_attn_norm.weight
-        ggml_tensor* t_attn_norm_w = GetWeight(time_prefix + "_norm.weight");
-        if (!t_attn_norm_w) { std::cerr << "Missing: " << time_prefix << "_norm.weight\n"; return nullptr; }
-        
-        ggml_tensor* x_norm = ggml_rms_norm(ctx, x_packed, 1e-12f);
-        x_norm = ggml_mul(ctx, x_norm, t_attn_norm_w);
-        
-        // blk.{l}.time_attn_qkv.weight
-        ggml_tensor* t_qkv_w = GetWeight(time_prefix + "_qkv.weight");
-        if (!t_qkv_w) { std::cerr << "Missing: " << time_prefix << "_qkv.weight\n"; return nullptr; }
+
+        ggml_tensor* x_norm = ggml_rms_norm(ctx, xin, 1e-12f);
+        x_norm = ggml_mul(ctx, x_norm, attn_norm_w);
 
         ggml_tensor* V = nullptr;
-        ggml_tensor* time_qk_source = nullptr;
-        size_t time_q_offset = 0;
-        size_t time_k_offset = static_cast<size_t>(DIM_INNER) * sizeof(float);
-        if (CanSplitQkvWeight(t_qkv_w, DIM_INNER)) {
-            ggml_tensor* t_qk_w = ggml_view_2d(ctx, t_qkv_w, t_qkv_w->ne[0], 2 * DIM_INNER,
-                                              t_qkv_w->nb[1], 0);
-            ggml_tensor* t_v_w = ggml_view_2d(ctx, t_qkv_w, t_qkv_w->ne[0], DIM_INNER,
-                                             t_qkv_w->nb[1],
-                                             static_cast<size_t>(2 * DIM_INNER) * t_qkv_w->nb[1]);
-
-            ggml_tensor* qk_out = ggml_mul_mat(ctx, t_qk_w, x_norm);
-            ggml_tensor* v_out = ggml_mul_mat(ctx, t_v_w, x_norm);
-            time_qk_source = qk_out;
-            SetTensorName(qk_out, "t" + std::to_string(layer) + ".qk.mm");
-            SetTensorName(v_out, "t" + std::to_string(layer) + ".v.mm");
-
-            ggml_tensor* V_view = ggml_view_4d(ctx, v_out, DIM_HEAD, T, HEADS, fb,
-                                              v_out->nb[1], DIM_HEAD * sizeof(float), v_out->nb[2], 0);
-            V = V_view;
-            SetTensorName(V, "t" + std::to_string(layer) + ".v.fa");
+        ggml_tensor* qk_source = nullptr;
+        const size_t k_offset = static_cast<size_t>(DIM_INNER) * sizeof(float);
+        if (CanSplitQkvWeight(qkv_w, DIM_INNER)) {
+            ggml_tensor* qk_w = ggml_view_2d(ctx, qkv_w, qkv_w->ne[0], 2 * DIM_INNER, qkv_w->nb[1], 0);
+            ggml_tensor* v_w = ggml_view_2d(ctx, qkv_w, qkv_w->ne[0], DIM_INNER, qkv_w->nb[1],
+                                            static_cast<size_t>(2 * DIM_INNER) * qkv_w->nb[1]);
+            ggml_tensor* qk_out = ggml_mul_mat(ctx, qk_w, x_norm);
+            ggml_tensor* v_out = ggml_mul_mat(ctx, v_w, x_norm);
+            qk_source = qk_out;
+            SetTensorName(qk_out, tag + ".qk.mm");
+            SetTensorName(v_out, tag + ".v.mm");
+            V = ggml_view_4d(ctx, v_out, DIM_HEAD, seq, HEADS, nseq,
+                             v_out->nb[1], DIM_HEAD * sizeof(float), v_out->nb[2], 0);
         } else {
-            LogSplitQkvFallbackOnce("time attention", t_qkv_w, DIM_INNER);
-            ggml_tensor* qkv_out = ggml_mul_mat(ctx, t_qkv_w, x_norm);
-            time_qk_source = qkv_out;
-            SetTensorName(qkv_out, "t" + std::to_string(layer) + ".qkv.mm");
-
-            ggml_tensor* V_view = ggml_view_4d(ctx, qkv_out, DIM_HEAD, T, HEADS, fb,
-                                              qkv_out->nb[1], DIM_HEAD * sizeof(float), qkv_out->nb[2],
-                                              2 * DIM_INNER * sizeof(float));
-            V = ggml_cont(ctx, V_view);
-            SetTensorName(V, "t" + std::to_string(layer) + ".v.fa");
-        }
-
-        int T_fb = T * fb;
-        ggml_tensor* Q_flat = ggml_view_4d(ctx, time_qk_source, DIM_HEAD, HEADS, T_fb, 1,
-                                           DIM_HEAD * sizeof(float), time_qk_source->nb[1],
-                                           static_cast<size_t>(T_fb) * time_qk_source->nb[1],
-                                           time_q_offset);
-        ggml_tensor* K_flat = ggml_view_4d(ctx, time_qk_source, DIM_HEAD, HEADS, T_fb, 1,
-                                           DIM_HEAD * sizeof(float), time_qk_source->nb[1],
-                                           static_cast<size_t>(T_fb) * time_qk_source->nb[1],
-                                           time_k_offset);
-        SetTensorName(Q_flat, "t" + std::to_string(layer) + ".q.rope.in.direct");
-        SetTensorName(K_flat, "t" + std::to_string(layer) + ".k.rope.in.direct");
-
-        ggml_tensor* Q_rope_flat = ApplyRopeExtNormalInplace(ctx, Q_flat, pos_time_exp, DIM_HEAD);
-        ggml_tensor* K_rope_flat = ApplyRopeExtNormalInplace(ctx, K_flat, pos_time_exp, DIM_HEAD);
-        SetTensorName(Q_rope_flat, "t" + std::to_string(layer) + ".q.rope.out");
-        SetTensorName(K_rope_flat, "t" + std::to_string(layer) + ".k.rope.out");
-
-        ggml_tensor* Q_rope_perm = RestoreDirectRopeFlat(ctx, Q_rope_flat, DIM_HEAD, HEADS, T, fb);
-        ggml_tensor* K_rope_perm = RestoreDirectRopeFlat(ctx, K_rope_flat, DIM_HEAD, HEADS, T, fb);
-        ggml_tensor* Q_rope = ggml_permute(ctx, Q_rope_perm, 0, 2, 1, 3);
-        ggml_tensor* K_rope = ggml_permute(ctx, K_rope_perm, 0, 2, 1, 3);
-        SetTensorName(Q_rope, "t" + std::to_string(layer) + ".q.fa");
-        SetTensorName(K_rope, "t" + std::to_string(layer) + ".k.fa");
-
-        // Flash Attention
-        // Inputs: [DIM_HEAD, T, HEADS, fb]
-        // Output: [DIM_HEAD, HEADS, T, fb] (permuted)
-        ggml_tensor* Q_fa = Q_rope;
-        ggml_tensor* K_fa = K_rope;
-        ggml_tensor* V_fa = V; // [DIM_HEAD, T, HEADS, fb]
-
-        float scale = 1.0f / sqrtf(static_cast<float>(DIM_HEAD));
-        ggml_tensor* attn_out_fa = ggml_flash_attn_ext(ctx, Q_fa, K_fa, V_fa, nullptr, scale, 0.0f, 0.0f);
-        SetTensorName(attn_out_fa, "t" + std::to_string(layer) + ".fa.out");
-        
-        // Gates
-        // blk.{l}.time_attn_gate.weight/bias
-        ggml_tensor* t_gate_w = GetWeight(time_prefix + "_gate.weight");
-        ggml_tensor* t_gate_b = GetWeight(time_prefix + "_gate.bias");
-        if (!t_gate_w || !t_gate_b) { std::cerr << "Missing gates weights\n"; return nullptr; }
-        
-        ggml_tensor* gates = ggml_mul_mat(ctx, t_gate_w, x_norm);
-        gates = ggml_add(ctx, gates, t_gate_b);
-        gates = ggml_sigmoid(ctx, gates);
-        SetTensorName(gates, "t" + std::to_string(layer) + ".gate.sig");
-
-        ggml_tensor* gates_bcast = ggml_view_4d(ctx, gates, 1, HEADS, T, fb,
-                                               gates->nb[0], gates->nb[1], gates->nb[2], 0);
-        SetTensorName(gates_bcast, "t" + std::to_string(layer) + ".gate.fa");
-        ggml_tensor* gated_out = ggml_mul(ctx, attn_out_fa, gates_bcast);
-        SetTensorName(gated_out, "t" + std::to_string(layer) + ".gate.mul.fa");
-        ggml_tensor* out_flat = ggml_reshape_3d(ctx, gated_out, DIM_INNER, T, fb);
-        SetTensorName(out_flat, "t" + std::to_string(layer) + ".out.flat");
-        
-        // blk.{l}.time_attn_out.weight
-        ggml_tensor* t_attn_out_w = GetWeight(time_prefix + "_out.weight");
-        if (!t_attn_out_w) { std::cerr << "Missing to_out_weight\n"; return nullptr; }
-        
-        ggml_tensor* attn_block_out = ggml_mul_mat(ctx, t_attn_out_w, out_flat);
-        ggml_tensor* x_resid1 = ggml_add(ctx, x_packed, attn_block_out);
-        
-        // FeedForward Block
-        // blk.{l}.time_ff_norm.weight
-        ggml_tensor* t_ff_norm_w = GetWeight(time_ff_prefix + "_norm.weight");
-        if (!t_ff_norm_w) { std::cerr << "Missing ff norm\n"; return nullptr; }
-        
-        ggml_tensor* x_resid1_norm = ggml_rms_norm(ctx, x_resid1, 1e-12f);
-        x_resid1_norm = ggml_mul(ctx, x_resid1_norm, t_ff_norm_w);
-        
-        // blk.{l}.time_ff_in.weight/bias
-        ggml_tensor* t_ff_in_w = GetWeight(time_ff_prefix + "_in.weight");
-        ggml_tensor* t_ff_in_b = GetWeight(time_ff_prefix + "_in.bias");
-        if (!t_ff_in_w || !t_ff_in_b) { std::cerr << "Missing ff in weights\n"; return nullptr; }
-        
-        ggml_tensor* ff_proj_in = ggml_mul_mat(ctx, t_ff_in_w, x_resid1_norm);
-        ff_proj_in = ggml_add(ctx, ff_proj_in, t_ff_in_b);
-        
-        ggml_tensor* gelu_out = ggml_gelu_erf(ctx, ff_proj_in);
-        
-
-        
-        // blk.{l}.time_ff_out.weight/bias
-        ggml_tensor* t_ff_out_w = GetWeight(time_ff_prefix + "_out.weight");
-        ggml_tensor* t_ff_out_b = GetWeight(time_ff_prefix + "_out.bias");
-        if (!t_ff_out_w || !t_ff_out_b) { std::cerr << "Missing ff out weights\n"; return nullptr; }
-        
-        ggml_tensor* ff_block_out = ggml_mul_mat(ctx, t_ff_out_w, gelu_out);
-        ff_block_out = ggml_add(ctx, ff_block_out, t_ff_out_b);
-        
-        x_packed = ggml_add(ctx, x_resid1, ff_block_out);
-        
-
-        
-        // Time Transformer Final Norm
-        // Only if transformer_norm_output_ is true (MelBand)
-        if (transformer_norm_output_) {
-            std::string time_norm_name = "blk." + std::to_string(layer) + ".time_norm.weight";
-            ggml_tensor* time_norm_w = GetWeight(time_norm_name);
-            if (!time_norm_w) { std::cerr << "Missing: " << time_norm_name << "\n"; return nullptr; }
-            
-            x_packed = ggml_rms_norm(ctx, x_packed, 1e-12f);
-            x_packed = ggml_mul(ctx, x_packed, time_norm_w);
-        }
-        
-        x = ggml_reshape_4d(ctx, x_packed, D, T, F, B);
-        x = ggml_permute(ctx, x, 0, 2, 1, 3);
-        // Required before freq reshape: removing this CONT makes ggml_reshape_3d
-        // assert on non-contiguous input in CUDA CTest.
-        x = ggml_cont(ctx, x);
-        
-        // ========== FREQ TRANSFORMER ==========
-        int tb = T * B;
-        ggml_tensor* x_freq_packed = ggml_reshape_3d(ctx, x, D, F, tb);
-        
-
-        
-        std::string freq_prefix = "blk." + std::to_string(layer) + ".freq_attn";
-        std::string freq_ff_prefix = "blk." + std::to_string(layer) + ".freq_ff";
-        
-        ggml_tensor* f_attn_norm_w = GetWeight(freq_prefix + "_norm.weight");
-        if (!f_attn_norm_w) { std::cerr << "Missing freq norm\n"; return nullptr; }
-        
-        ggml_tensor* x_fnorm = ggml_rms_norm(ctx, x_freq_packed, 1e-12f);
-        x_fnorm = ggml_mul(ctx, x_fnorm, f_attn_norm_w);
-        
-
-        
-        ggml_tensor* f_qkv_w = GetWeight(freq_prefix + "_qkv.weight");
-        if (!f_qkv_w) { std::cerr << "Missing freq qkv\n"; return nullptr; }
-
-        ggml_tensor* fV = nullptr;
-        ggml_tensor* freq_qk_source = nullptr;
-        size_t freq_q_offset = 0;
-        size_t freq_k_offset = static_cast<size_t>(DIM_INNER) * sizeof(float);
-        if (CanSplitQkvWeight(f_qkv_w, DIM_INNER)) {
-            ggml_tensor* f_qk_w = ggml_view_2d(ctx, f_qkv_w, f_qkv_w->ne[0], 2 * DIM_INNER,
-                                               f_qkv_w->nb[1], 0);
-            ggml_tensor* f_v_w = ggml_view_2d(ctx, f_qkv_w, f_qkv_w->ne[0], DIM_INNER,
-                                              f_qkv_w->nb[1],
-                                              static_cast<size_t>(2 * DIM_INNER) * f_qkv_w->nb[1]);
-
-            ggml_tensor* f_qk_out = ggml_mul_mat(ctx, f_qk_w, x_fnorm);
-            ggml_tensor* f_v_out = ggml_mul_mat(ctx, f_v_w, x_fnorm);
-            freq_qk_source = f_qk_out;
-            SetTensorName(f_qk_out, "f" + std::to_string(layer) + ".qk.mm");
-            SetTensorName(f_v_out, "f" + std::to_string(layer) + ".v.mm");
-
-            ggml_tensor* fV_view = ggml_view_4d(ctx, f_v_out, DIM_HEAD, F, HEADS, tb,
-                                               f_v_out->nb[1], DIM_HEAD * sizeof(float), f_v_out->nb[2], 0);
-            fV = fV_view;
-            SetTensorName(fV, "f" + std::to_string(layer) + ".v.fa");
-        } else {
-            LogSplitQkvFallbackOnce("freq attention", f_qkv_w, DIM_INNER);
-            ggml_tensor* f_qkv_out = ggml_mul_mat(ctx, f_qkv_w, x_fnorm);
-            freq_qk_source = f_qkv_out;
-            SetTensorName(f_qkv_out, "f" + std::to_string(layer) + ".qkv.mm");
-
-            ggml_tensor* fV_view = ggml_view_4d(ctx, f_qkv_out, DIM_HEAD, F, HEADS, tb,
-                                               f_qkv_out->nb[1], DIM_HEAD * sizeof(float), f_qkv_out->nb[2],
+            LogSplitQkvFallbackOnce(attn_prefix.c_str(), qkv_w, DIM_INNER);
+            ggml_tensor* qkv_out = ggml_mul_mat(ctx, qkv_w, x_norm);
+            qk_source = qkv_out;
+            SetTensorName(qkv_out, tag + ".qkv.mm");
+            ggml_tensor* V_view = ggml_view_4d(ctx, qkv_out, DIM_HEAD, seq, HEADS, nseq,
+                                               qkv_out->nb[1], DIM_HEAD * sizeof(float), qkv_out->nb[2],
                                                2 * DIM_INNER * sizeof(float));
-            fV = ggml_cont(ctx, fV_view);
-            SetTensorName(fV, "f" + std::to_string(layer) + ".v.fa");
+            V = ggml_cont(ctx, V_view);
         }
+        SetTensorName(V, tag + ".v.fa");
 
-        int F_tb = F * tb;
-        ggml_tensor* fQ_flat = ggml_view_4d(ctx, freq_qk_source, DIM_HEAD, HEADS, F_tb, 1,
-                                            DIM_HEAD * sizeof(float), freq_qk_source->nb[1],
-                                            static_cast<size_t>(F_tb) * freq_qk_source->nb[1],
-                                            freq_q_offset);
-        ggml_tensor* fK_flat = ggml_view_4d(ctx, freq_qk_source, DIM_HEAD, HEADS, F_tb, 1,
-                                            DIM_HEAD * sizeof(float), freq_qk_source->nb[1],
-                                            static_cast<size_t>(F_tb) * freq_qk_source->nb[1],
-                                            freq_k_offset);
-        SetTensorName(fQ_flat, "f" + std::to_string(layer) + ".q.rope.in.direct");
-        SetTensorName(fK_flat, "f" + std::to_string(layer) + ".k.rope.in.direct");
+        const int rows = seq * nseq;
+        ggml_tensor* pos_view = ggml_view_1d(ctx, pos, rows, 0);
+        ggml_tensor* Q_flat = ggml_view_4d(ctx, qk_source, DIM_HEAD, HEADS, rows, 1,
+                                           DIM_HEAD * sizeof(float), qk_source->nb[1],
+                                           static_cast<size_t>(rows) * qk_source->nb[1], 0);
+        ggml_tensor* K_flat = ggml_view_4d(ctx, qk_source, DIM_HEAD, HEADS, rows, 1,
+                                           DIM_HEAD * sizeof(float), qk_source->nb[1],
+                                           static_cast<size_t>(rows) * qk_source->nb[1], k_offset);
+        ggml_tensor* Q_rope_flat = ApplyRopeExtNormalInplace(ctx, Q_flat, pos_view, DIM_HEAD);
+        ggml_tensor* K_rope_flat = ApplyRopeExtNormalInplace(ctx, K_flat, pos_view, DIM_HEAD);
+        ggml_tensor* Q_rope = ggml_permute(ctx, RestoreDirectRopeFlat(ctx, Q_rope_flat, DIM_HEAD, HEADS, seq, nseq), 0, 2, 1, 3);
+        ggml_tensor* K_rope = ggml_permute(ctx, RestoreDirectRopeFlat(ctx, K_rope_flat, DIM_HEAD, HEADS, seq, nseq), 0, 2, 1, 3);
+        SetTensorName(Q_rope, tag + ".q.fa");
+        SetTensorName(K_rope, tag + ".k.fa");
 
-        ggml_tensor* fQ_rope_flat = ApplyRopeExtNormalInplace(ctx, fQ_flat, pos_freq_exp, DIM_HEAD);
-        ggml_tensor* fK_rope_flat = ApplyRopeExtNormalInplace(ctx, fK_flat, pos_freq_exp, DIM_HEAD);
-        SetTensorName(fQ_rope_flat, "f" + std::to_string(layer) + ".q.rope.out");
-        SetTensorName(fK_rope_flat, "f" + std::to_string(layer) + ".k.rope.out");
+        // [DIM_HEAD, seq, HEADS, nseq] → [DIM_HEAD, HEADS, seq, nseq]
+        ggml_tensor* attn_out = ggml_flash_attn_ext(ctx, Q_rope, K_rope, V, nullptr, scale, 0.0f, 0.0f);
+        SetTensorName(attn_out, tag + ".fa.out");
 
-        ggml_tensor* fQ_rope_perm = RestoreDirectRopeFlat(ctx, fQ_rope_flat, DIM_HEAD, HEADS, F, tb);
-        ggml_tensor* fK_rope_perm = RestoreDirectRopeFlat(ctx, fK_rope_flat, DIM_HEAD, HEADS, F, tb);
-        ggml_tensor* fQ_rope = ggml_permute(ctx, fQ_rope_perm, 0, 2, 1, 3);
-        ggml_tensor* fK_rope = ggml_permute(ctx, fK_rope_perm, 0, 2, 1, 3);
-        SetTensorName(fQ_rope, "f" + std::to_string(layer) + ".q.fa");
-        SetTensorName(fK_rope, "f" + std::to_string(layer) + ".k.fa");
-        
-        // Flash Attention (Freq)
-        // Inputs: [DIM_HEAD, F, HEADS, tb]
-        ggml_tensor* fQ_fa = fQ_rope;
-        ggml_tensor* fK_fa = fK_rope;
-        ggml_tensor* fV_fa = fV; // [DIM_HEAD, F, HEADS, tb]
+        ggml_tensor* gates = ggml_mul_mat(ctx, gate_w, x_norm);
+        gates = ggml_add(ctx, gates, gate_b);
+        gates = ggml_sigmoid(ctx, gates);
+        ggml_tensor* gates_bcast = ggml_view_4d(ctx, gates, 1, HEADS, seq, nseq,
+                                                gates->nb[0], gates->nb[1], gates->nb[2], 0);
+        ggml_tensor* gated_out = ggml_mul(ctx, attn_out, gates_bcast);
+        ggml_tensor* out_flat = ggml_reshape_3d(ctx, gated_out, DIM_INNER, seq, nseq);
 
-        ggml_tensor* f_attn_out_fa = ggml_flash_attn_ext(ctx, fQ_fa, fK_fa, fV_fa, nullptr, scale, 0.0f, 0.0f);
-        SetTensorName(f_attn_out_fa, "f" + std::to_string(layer) + ".fa.out");
+        ggml_tensor* attn_block_out = ggml_mul_mat(ctx, attn_out_w, out_flat);
+        ggml_tensor* x_resid1 = ggml_add(ctx, xin, attn_block_out);
 
-        ggml_tensor* f_gate_w = GetWeight(freq_prefix + "_gate.weight");
-        ggml_tensor* f_gate_b = GetWeight(freq_prefix + "_gate.bias");
-        if (!f_gate_w || !f_gate_b) { std::cerr << "Missing freq gates\n"; return nullptr; }
-        
-        ggml_tensor* f_gates = ggml_mul_mat(ctx, f_gate_w, x_fnorm);
-        f_gates = ggml_add(ctx, f_gates, f_gate_b);
-        f_gates = ggml_sigmoid(ctx, f_gates);
-        SetTensorName(f_gates, "f" + std::to_string(layer) + ".gate.sig");
+        ggml_tensor* x_resid1_norm = ggml_rms_norm(ctx, x_resid1, 1e-12f);
+        x_resid1_norm = ggml_mul(ctx, x_resid1_norm, ff_norm_w);
+        ggml_tensor* ff = ggml_mul_mat(ctx, ff_in_w, x_resid1_norm);
+        ff = ggml_add(ctx, ff, ff_in_b);
+        ff = ggml_gelu_erf(ctx, ff);
+        ff = ggml_mul_mat(ctx, ff_out_w, ff);
+        ff = ggml_add(ctx, ff, ff_out_b);
+        ggml_tensor* out = ggml_add(ctx, x_resid1, ff);
 
-        ggml_tensor* f_gates_bcast = ggml_view_4d(ctx, f_gates, 1, HEADS, F, tb,
-                                                  f_gates->nb[0], f_gates->nb[1], f_gates->nb[2], 0);
-        SetTensorName(f_gates_bcast, "f" + std::to_string(layer) + ".gate.fa");
-        ggml_tensor* f_gated_out = ggml_mul(ctx, f_attn_out_fa, f_gates_bcast);
-        SetTensorName(f_gated_out, "f" + std::to_string(layer) + ".gate.mul.fa");
-        ggml_tensor* f_out_flat = ggml_reshape_3d(ctx, f_gated_out, DIM_INNER, F, tb);
-        SetTensorName(f_out_flat, "f" + std::to_string(layer) + ".out.flat");
-        
-
-        
-        ggml_tensor* f_attn_out_w = GetWeight(freq_prefix + "_out.weight");
-        if (!f_attn_out_w) { std::cerr << "Missing freq to_out\n"; return nullptr; }
-        
-        ggml_tensor* f_attn_block_out = ggml_mul_mat(ctx, f_attn_out_w, f_out_flat);
-        ggml_tensor* f_x_resid1 = ggml_add(ctx, x_freq_packed, f_attn_block_out);
-        
-
-        
-        // Freq FeedForward
-        ggml_tensor* f_ff_norm_w = GetWeight(freq_ff_prefix + "_norm.weight");
-        if (!f_ff_norm_w) { std::cerr << "Missing freq ff norm\n"; return nullptr; }
-        
-        ggml_tensor* f_x_resid1_norm = ggml_rms_norm(ctx, f_x_resid1, 1e-12f);
-        f_x_resid1_norm = ggml_mul(ctx, f_x_resid1_norm, f_ff_norm_w);
-        
-        ggml_tensor* f_ff_in_w = GetWeight(freq_ff_prefix + "_in.weight");
-        ggml_tensor* f_ff_in_b = GetWeight(freq_ff_prefix + "_in.bias");
-        if (!f_ff_in_w || !f_ff_in_b) { std::cerr << "Missing freq ff in\n"; return nullptr; }
-        
-        ggml_tensor* f_ff_proj_in = ggml_mul_mat(ctx, f_ff_in_w, f_x_resid1_norm);
-        f_ff_proj_in = ggml_add(ctx, f_ff_proj_in, f_ff_in_b);
-        
-        ggml_tensor* f_gelu_out = ggml_gelu_erf(ctx, f_ff_proj_in);
-        
-
-        
-        ggml_tensor* f_ff_out_w = GetWeight(freq_ff_prefix + "_out.weight");
-        ggml_tensor* f_ff_out_b = GetWeight(freq_ff_prefix + "_out.bias");
-        if (!f_ff_out_w || !f_ff_out_b) { std::cerr << "Missing freq ff out\n"; return nullptr; }
-        
-        ggml_tensor* f_ff_block_out = ggml_mul_mat(ctx, f_ff_out_w, f_gelu_out);
-        f_ff_block_out = ggml_add(ctx, f_ff_block_out, f_ff_out_b);
-        
-        x_freq_packed = ggml_add(ctx, f_x_resid1, f_ff_block_out);
-        
-        // Freq Transformer Final Norm
-        // Only if transformer_norm_output_ is true (MelBand)
         if (transformer_norm_output_) {
-            std::string freq_norm_name = "blk." + std::to_string(layer) + ".freq_norm.weight";
-            ggml_tensor* freq_norm_w = GetWeight(freq_norm_name);
-            if (!freq_norm_w) { std::cerr << "Missing: " << freq_norm_name << "\n"; return nullptr; }
-            
-            x_freq_packed = ggml_rms_norm(ctx, x_freq_packed, 1e-12f);
-            x_freq_packed = ggml_mul(ctx, x_freq_packed, freq_norm_w);
+            ggml_tensor* norm_w = GetWeight(norm_name);
+            if (!norm_w) { std::cerr << "Missing: " << norm_name << "\n"; return nullptr; }
+            out = ggml_rms_norm(ctx, out, 1e-12f);
+            out = ggml_mul(ctx, out, norm_w);
         }
-        
-        x = ggml_reshape_4d(ctx, x_freq_packed, D, F, T, B);
-        
+        return out;
+    };
+
+    std::vector<ggml_tensor*> skip_outputs;
+    const int bands_per_tile = TileCount(tile_rows_, T, F);
+    const int frames_per_tile = TileCount(tile_rows_, F, T);
+
+    for (int layer = 0; layer < depth_; ++layer) {
+        const std::string l = std::to_string(layer);
         if (skip_connection_) {
-            skip_outputs.push_back(x);
+            for (ggml_tensor* s : skip_outputs) {
+                ggml_build_forward_expand(gf, ggml_add_inplace(ctx, x, s));
+            }
+        }
+
+        // ========== TIME TRANSFORMER: one sequence of T frames per band, tiled over bands ==========
+        for (int b0 = 0; b0 < F; b0 += bands_per_tile) {
+            const int nb = std::min(bands_per_tile, F - b0);
+            // bands [b0, b0 + nb) seen as [D, T, nb]
+            ggml_tensor* src = ggml_view_3d(ctx, x, D, T, nb, x->nb[2], x->nb[1], b0 * x->nb[1]);
+            ggml_tensor* xin = ggml_cont(ctx, src);
+            ggml_tensor* out = block(xin, T, nb, pos_time_exp, "blk." + l + ".time_attn", "blk." + l + ".time_ff",
+                                     "blk." + l + ".time_norm.weight", "t" + l);
+            if (!out) return nullptr;
+            ggml_tensor* dst = ggml_view_3d(ctx, x, D, T, nb, x->nb[2], x->nb[1], b0 * x->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, out, dst));
+        }
+
+        // ========== FREQ TRANSFORMER: one sequence of F bands per frame, tiled over frames ==========
+        for (int t0 = 0; t0 < T; t0 += frames_per_tile) {
+            const int nt = std::min(frames_per_tile, T - t0);
+            ggml_tensor* xin = ggml_view_3d(ctx, x, D, F, nt, x->nb[1], x->nb[2], t0 * x->nb[2]);
+            ggml_tensor* out = block(xin, F, nt, pos_freq_exp, "blk." + l + ".freq_attn", "blk." + l + ".freq_ff",
+                                     "blk." + l + ".freq_norm.weight", "f" + l);
+            if (!out) return nullptr;
+            ggml_tensor* dst = ggml_view_3d(ctx, x, D, F, nt, x->nb[1], x->nb[2], t0 * x->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, out, dst));
+        }
+
+        if (skip_connection_) {
+            ggml_tensor* s = ggml_cont(ctx, x);
+            ggml_build_forward_expand(gf, s);
+            skip_outputs.push_back(s);
         }
     }
-    
+
     // Global Final Norm (BS Roformer only)
     if (has_final_norm_) {
         ggml_tensor* final_norm_w = GetWeight("final_norm.weight");
         if (!final_norm_w) { std::cerr << "Missing: final_norm.weight\n"; return nullptr; }
-        x = ggml_rms_norm(ctx, x, 1e-12f);
-        x = ggml_mul(ctx, x, final_norm_w);
+        ggml_tensor* normed = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-12f), final_norm_w);
+        x = ggml_cont(ctx, normed);
+        ggml_build_forward_expand(gf, x);
     }
-    
+
     return x;
 }
 
@@ -762,24 +549,16 @@ ggml_tensor* BSRoformer::BuildMaskEstimatorGraph(
     int n_frames,
     int batch
 ) {
-    // Following test_10_full_model.cpp lines 532-618 EXACTLY
     // Input shape: [dim, num_bands, n_frames, batch]
     // Output: [total_out_dim, num_stems, n_frames, batch]
-    
     const int DIM = dim_;
     const int NUM_BANDS = num_bands_;
     const int NUM_STEMS = num_stems_;
-    
-    // Calculate band_out_dims from mask_est.0.freq.{b}.mlp.4.weight shape
-    // Calculate band_out_dims from last MLP weight
+
     std::vector<int> band_out_dims(NUM_BANDS);
     int total_out_dim = 0;
-    
-    // Last MLP layer index is (mlp_num_layers_ - 1) * 2
     int last_mlp_idx = (mlp_num_layers_ - 1) * 2;
-
     for (int b = 0; b < NUM_BANDS; ++b) {
-        // mask_est.0.freq.{b}.mlp.{last}.weight
         std::string w_last_name = "mask_est.0.freq." + std::to_string(b) + ".mlp." + std::to_string(last_mlp_idx) + ".weight";
         ggml_tensor* w_last = GetWeight(w_last_name);
         if (!w_last) {
@@ -789,89 +568,52 @@ ggml_tensor* BSRoformer::BuildMaskEstimatorGraph(
         band_out_dims[b] = static_cast<int>(w_last->ne[1]) / 2;  // GLU halves the dimension
         total_out_dim += band_out_dims[b];
     }
-    
-    ggml_tensor* x = input;  // [D, F, T, B]
-    
-    std::vector<ggml_tensor*> stem_outputs;
-    stem_outputs.reserve(NUM_STEMS);
-    
-    for (int s = 0; s < NUM_STEMS; ++s) {
-        std::vector<ggml_tensor*> band_outputs;
-        band_outputs.reserve(NUM_BANDS);
-        
-        for (int b = 0; b < NUM_BANDS; ++b) {
-            // Extract band input: [DIM, n_frames, batch] for this band
-            // Since input is same for all stems, we could cache this view? 
-            // GGML graph deduplication might handle it, but explicit view is fine.
-            ggml_tensor* band_in = ggml_view_3d(ctx, x,
-                                                DIM, n_frames, batch,
-                                                x->nb[2], x->nb[3],
-                                                b * x->nb[1]);
-            
-            // mask_est.{s}.freq.{b}.mlp...
-            std::string prefix = "mask_est." + std::to_string(s) + ".freq." + std::to_string(b) + ".mlp.";
-            
-            // MLP Layer 0
-            // Dynamic MLP Construction
-            ggml_tensor* mlp_current = band_in;
 
+    ggml_tensor* x = input;  // [D, F, T, B]
+    // Full-size output created by a node rather than a leaf: ggml-alloc keeps leaves allocated for the whole graph, while
+    // a node only takes compute buffer space from here on. Each band is then copied into it.
+    ggml_tensor* mask_output = ggml_repeat_4d(ctx, ggml_view_1d(ctx, x, 1, 0), total_out_dim, NUM_STEMS, n_frames, batch);
+    SetTensorName(mask_output, "mask.out");
+    ggml_set_output(mask_output);
+    ggml_build_forward_expand(gf, mask_output);
+
+    for (int s = 0; s < NUM_STEMS; ++s) {
+        size_t out_off = 0;
+        for (int b = 0; b < NUM_BANDS; ++b) {
+            ggml_tensor* band_in = ggml_view_3d(ctx, x, DIM, n_frames, batch, x->nb[2], x->nb[3], b * x->nb[1]);
+            std::string prefix = "mask_est." + std::to_string(s) + ".freq." + std::to_string(b) + ".mlp.";
+            ggml_tensor* mlp_current = band_in;
             for (int layer_idx = 0; layer_idx < mlp_num_layers_; ++layer_idx) {
-                int seq_idx = layer_idx * 2; // 0, 2, 4...
-                
-                std::string w_name = prefix + std::to_string(seq_idx) + ".weight";
-                std::string b_name = prefix + std::to_string(seq_idx) + ".bias";
-                
-                ggml_tensor* w = GetWeight(w_name);
-                ggml_tensor* b = GetWeight(b_name);
-                
-                if (!w || !b) {
+                int seq_idx = layer_idx * 2;
+                ggml_tensor* w = GetWeight(prefix + std::to_string(seq_idx) + ".weight");
+                ggml_tensor* bias = GetWeight(prefix + std::to_string(seq_idx) + ".bias");
+                if (!w || !bias) {
                     std::cerr << "Missing mask weights s=" << s << " b=" << b << " l=" << seq_idx << "\n";
                     return nullptr;
                 }
-                
                 mlp_current = ggml_mul_mat(ctx, w, mlp_current);
-                mlp_current = ggml_add(ctx, mlp_current, b);
-                
-                // Activation (Tanh) for all but last layer
+                mlp_current = ggml_add(ctx, mlp_current, bias);
                 if (layer_idx < mlp_num_layers_ - 1) {
                     mlp_current = ggml_tanh(ctx, mlp_current);
                 }
             }
-            
-            // GLU
+
             int dim_out = band_out_dims[b];
-            
-            ggml_tensor* glu_a = ggml_view_3d(ctx, mlp_current,
-                                              dim_out, n_frames, batch,
+            ggml_tensor* glu_a = ggml_view_3d(ctx, mlp_current, dim_out, n_frames, batch,
                                               mlp_current->nb[1], mlp_current->nb[2], 0);
-            ggml_tensor* glu_b = ggml_view_3d(ctx, mlp_current,
-                                              dim_out, n_frames, batch,
-                                              mlp_current->nb[1], mlp_current->nb[2],
-                                              dim_out * sizeof(float));
-            SetTensorName(glu_a, "mask.glu.a");
-            SetTensorName(glu_b, "mask.glu.b");
-
-            // Rejected: splitting the final GLU projection into separate A/B matmuls removed
-            // this CONT, but changed the q8 CUDA output hash and increased nodes/latency
-            // (2104->2290 nodes, 3.713s->3.762s on test_segment.wav).
+            ggml_tensor* glu_b = ggml_view_3d(ctx, mlp_current, dim_out, n_frames, batch,
+                                              mlp_current->nb[1], mlp_current->nb[2], dim_out * sizeof(float));
             glu_b = ggml_cont(ctx, glu_b);
-            SetTensorName(glu_b, "mask.glu.b.sig.cont");
-            
-            ggml_tensor* glu_b_sig = ggml_sigmoid(ctx, glu_b);
-            ggml_tensor* band_out = ggml_mul(ctx, glu_a, glu_b_sig);
-            SetTensorName(glu_b_sig, "mask.glu.b.sig");
-            SetTensorName(band_out, "mask.glu.mul");
-            
-            ggml_tensor* band_out_4d = ggml_reshape_4d(ctx, band_out, dim_out, 1, n_frames, batch);
-            band_outputs.push_back(band_out_4d);
-        }
+            ggml_tensor* band_out = ggml_mul(ctx, glu_a, ggml_sigmoid(ctx, glu_b));  // [dim_out, T, B]
 
-        ggml_tensor* stem_output = ConcatBalanced(ctx, band_outputs, 0);
-        stem_outputs.push_back(stem_output);
+            ggml_tensor* dst = ggml_view_3d(ctx, mask_output, dim_out, n_frames, batch,
+                                            mask_output->nb[2], mask_output->nb[3],
+                                            s * mask_output->nb[1] + out_off * sizeof(float));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, band_out, dst));
+            out_off += dim_out;
+        }
     }
 
-    ggml_tensor* mask_output = ConcatBalanced(ctx, stem_outputs, 1);
-    ggml_set_output(mask_output);
     ggml_build_forward_expand(gf, mask_output);
     return mask_output;
 }
