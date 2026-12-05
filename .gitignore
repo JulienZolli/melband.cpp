@@ -1,3 +1,4 @@
 build*
-bench_outputs/
-tests/data
+*.gguf
+*.ckpt
+__pycache__/

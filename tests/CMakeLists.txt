@@ -51,17 +51,3 @@ add_test(NAME test_audio COMMAND test_audio)
 bsr_copy_ggml_runtime_dlls(test_audio)
 bsr_add_test(test_component_stft)
 set_tests_properties(test_audio test_component_stft PROPERTIES LABELS unit)
-
-# Reference tests against PyTorch outputs: need a model and data from scripts/generate_test_data.py (see README.md
-# in this directory). Registered only when that data is there.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data" OR DEFINED ENV{BSR_TEST_DATA_DIR})
-    bsr_add_test(test_component_bandsplit)
-    bsr_add_test(test_component_layers)
-    bsr_add_test(test_component_mask)
-    bsr_add_test(test_inference)
-    bsr_add_test(test_chunking_logic)
-    bsr_add_test(test_stft_consistency)
-    bsr_add_test(test_cancel_callback)
-else()
-    message(STATUS "Reference tests: skipped (no tests/data and no BSR_TEST_DATA_DIR)")
-endif()

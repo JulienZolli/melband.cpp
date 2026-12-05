@@ -3,7 +3,7 @@
 
     python3 scripts/convert_melband.py MelBandRoformer.ckpt model.gguf [--types mixed|q8_0|f16|f32] [--type REGEX=TYPE ...]
 
-Compared with scripts/convert_to_gguf.py (the general converter, which needs torch, librosa, gguf and a YAML config):
+Compared with convert_to_gguf.py of BSRoformer.cpp (the general converter, which needs torch, librosa, gguf and a YAML config):
   - numpy is the only dependency;
   - the checkpoint must have the SHA-256 of the file fetch_checkpoint.py downloads, and is never unpickled by
     torch.load: a restricted Unpickler only accepts what a state_dict of float32 tensors contains, nothing executable;
@@ -169,7 +169,7 @@ def check_shapes(sd: dict) -> None:
         if k not in sd or sd[k].shape != shape:
             got = sd[k].shape if k in sd else "missing"
             raise ValueError(f"checkpoint: {k} is {got}, expected {shape}: not Kim's vocals Mel-Band RoFormer. "
-                             "Use scripts/convert_to_gguf.py with the model's YAML config instead.")
+                             "Use BSRoformer.cpp's scripts/convert_to_gguf.py with the model's YAML config instead.")
     layers = {int(k.split(".")[1]) for k in sd if k.startswith("layers.")}
     bands = {int(k.split(".")[2]) for k in sd if k.startswith("band_split.to_features.")}
     if len(layers) != depth or len(bands) != NUM_BANDS:
