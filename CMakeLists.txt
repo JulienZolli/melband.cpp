@@ -9,6 +9,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #================================================
 
 option(GGML_CUDA "Enable CUDA backend" OFF)
+# llamafile's sgemm kernels: about 27% faster on AVX2 CPUs; ggml leaves them off when built as a subproject
+set(GGML_LLAMAFILE ON CACHE BOOL "ggml: use llamafile sgemm")
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(BSR_TOP_LEVEL ON)
 else()
