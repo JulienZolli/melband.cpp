@@ -26,8 +26,8 @@ public:
     BSRoformer();
     ~BSRoformer();
 
-    // Initialize model from GGUF file
-    void Initialize(const std::string& model_path);
+    // Initialize model from GGUF file. n_threads: CPU backend threads (0 = all hardware threads).
+    void Initialize(const std::string& model_path, int n_threads = 0, bool force_cpu = false);
     
     // ========== Accessors for weights and config ==========
     

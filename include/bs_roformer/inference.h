@@ -15,11 +15,19 @@ struct ggml_cgraph;
 struct ggml_gallocr;
 struct ggml_tensor;
 
+// Runtime options, independent of the model file.
+struct InferenceOptions {
+    // CPU backend threads; 0 = all hardware threads.
+    int n_threads = 0;
+    // Use the CPU backend even when a GPU backend is available (same as BSR_FORCE_CPU=1).
+    bool force_cpu = false;
+};
+
 class Inference {
 public:
     using CancelCallback = std::function<bool()>;
 
-    Inference(const std::string& model_path);
+    explicit Inference(const std::string& model_path, const InferenceOptions& options = {});
     ~Inference();
 
     // Process a full audio track (interleaved stereo float32)

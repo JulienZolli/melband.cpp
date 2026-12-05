@@ -3,12 +3,15 @@
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <gguf.h>
+#include <ggml-cpu.h>
 #include <iostream>
 #include <stdexcept>
 #include <cstring>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -90,8 +93,8 @@ BSRoformer::~BSRoformer() {
     if (ctx_weights_) ggml_free(ctx_weights_);
 }
 
-void BSRoformer::Initialize(const std::string& model_path) {
-    if (EnvIsSet("BSR_FORCE_CPU")) {
+void BSRoformer::Initialize(const std::string& model_path, int n_threads, bool force_cpu) {
+    if (force_cpu || EnvIsSet("BSR_FORCE_CPU")) {
         backend_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     } else {
         backend_ = ggml_backend_init_best();
@@ -100,6 +103,11 @@ void BSRoformer::Initialize(const std::string& model_path) {
         throw std::runtime_error("Failed to initialize ggml backend");
     }
     std::cout << "Using backend: " << ggml_backend_name(backend_) << std::endl;
+    if (ggml_backend_is_cpu(backend_)) {
+        // ggml's own default is GGML_DEFAULT_N_THREADS (4), whatever the machine
+        if (n_threads <= 0) n_threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+        ggml_backend_cpu_set_n_threads(backend_, n_threads);
+    }
 
     LoadWeights(model_path);
 }

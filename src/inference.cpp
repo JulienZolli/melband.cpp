@@ -64,9 +64,9 @@ std::vector<float> GetWindow(int size, int fade_size) {
 }
 
 
-Inference::Inference(const std::string& model_path) {
+Inference::Inference(const std::string& model_path, const InferenceOptions& options) {
     model_ = std::make_unique<BSRoformer>();
-    model_->Initialize(model_path);
+    model_->Initialize(model_path, options.n_threads, options.force_cpu);
 }
 
 int Inference::GetDefaultChunkSize() const {
