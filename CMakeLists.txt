@@ -9,7 +9,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 #================================================
 
 option(GGML_CUDA "Enable CUDA backend" OFF)
-option(BSR_BUILD_TESTS "Build tests" OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(BSR_TOP_LEVEL ON)
+else()
+    set(BSR_TOP_LEVEL OFF)
+endif()
+option(BSR_BUILD_TESTS "Build tests (run them with ctest)" ${BSR_TOP_LEVEL})
 option(BSR_BUILD_CLI "Build CLI application" ON)
 
 #================================================
