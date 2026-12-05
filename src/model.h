@@ -173,6 +173,11 @@ private:
     std::vector<int> num_bands_per_freq_;
     std::vector<int> num_freqs_per_band_;
     
+    bool cpu_backend_ = false;
+
     // Helper to load GGUF
     void LoadWeights(const std::string& path);
+
+    ggml_tensor* Tanh(ggml_context* ctx, ggml_tensor* x) const;
+    ggml_tensor* GeluErf(ggml_context* ctx, ggml_tensor* x) const;
 };

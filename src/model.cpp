@@ -1,4 +1,5 @@
 #include "model.h"
+#include "activations.h"
 #include <ggml.h>
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
@@ -80,7 +81,8 @@ void BSRoformer::Initialize(const std::string& model_path, int n_threads, bool f
         throw std::runtime_error("Failed to initialize ggml backend");
     }
     std::cout << "Using backend: " << ggml_backend_name(backend_) << std::endl;
-    if (ggml_backend_is_cpu(backend_)) {
+    cpu_backend_ = ggml_backend_is_cpu(backend_);
+    if (cpu_backend_) {
         // ggml's own default is GGML_DEFAULT_N_THREADS (4), whatever the machine
         if (n_threads <= 0) n_threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
         ggml_backend_cpu_set_n_threads(backend_, n_threads);
@@ -300,6 +302,17 @@ int BSRoformer::GetTotalDimInput() const {
 
 // ========== Graph Building Functions ==========
 
+// Activations: vectorized custom ops on the CPU backend (activations.h), regular ggml ops on other backends.
+ggml_tensor* BSRoformer::Tanh(ggml_context* ctx, ggml_tensor* x) const {
+    ggml_tensor* y = cpu_backend_ ? bsr::TanhInplace(ctx, x) : nullptr;
+    return y ? y : ggml_tanh(ctx, x);
+}
+
+ggml_tensor* BSRoformer::GeluErf(ggml_context* ctx, ggml_tensor* x) const {
+    ggml_tensor* y = cpu_backend_ ? bsr::GeluErfInplace(ctx, x) : nullptr;
+    return y ? y : ggml_gelu_erf(ctx, x);
+}
+
 // Row tiling. The time transformer is independent from one band to the next, and the frequency transformer from one
 // frame to the next. Each one therefore runs on tiles of about tile_rows_ rows (like the ubatch of llama.cpp), and all
 // tiles reuse the same region of the compute buffer instead of holding activations for every row at once. The residual
@@ -473,7 +486,7 @@ ggml_tensor* BSRoformer::BuildTransformersGraph(
         x_resid1_norm = ggml_mul(ctx, x_resid1_norm, ff_norm_w);
         ggml_tensor* ff = ggml_mul_mat(ctx, ff_in_w, x_resid1_norm);
         ff = ggml_add(ctx, ff, ff_in_b);
-        ff = ggml_gelu_erf(ctx, ff);
+        ff = GeluErf(ctx, ff);
         ff = ggml_mul_mat(ctx, ff_out_w, ff);
         ff = ggml_add(ctx, ff, ff_out_b);
         ggml_tensor* out = ggml_add(ctx, x_resid1, ff);
@@ -594,7 +607,7 @@ ggml_tensor* BSRoformer::BuildMaskEstimatorGraph(
                 mlp_current = ggml_mul_mat(ctx, w, mlp_current);
                 mlp_current = ggml_add(ctx, mlp_current, bias);
                 if (layer_idx < mlp_num_layers_ - 1) {
-                    mlp_current = ggml_tanh(ctx, mlp_current);
+                    mlp_current = Tanh(ctx, mlp_current);
                 }
             }
 

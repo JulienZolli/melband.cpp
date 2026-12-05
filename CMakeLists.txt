@@ -63,6 +63,7 @@ endif()
 #================================================
 
 set(BSR_SOURCES
+    src/activations.cpp
     src/model.cpp
     src/utils.cpp
     src/inference.cpp
