@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Build Options
 #================================================
 
-option(GGML_CUDA "Enable CUDA backend" ON)
+option(GGML_CUDA "Enable CUDA backend" OFF)
 option(BSR_BUILD_TESTS "Build tests" OFF)
 option(BSR_BUILD_CLI "Build CLI application" ON)
 
@@ -41,12 +41,11 @@ if(NOT TARGET ggml)
             set(GGML_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../ggml")
             message(STATUS "Using GGML from sibling directory: ${GGML_PATH}")
         else()
-            message(FATAL_ERROR 
+            message(FATAL_ERROR
                 "ggml not found. Please either:\n"
-                "  1. Add ggml as submodule: git submodule add https://github.com/ggerganov/ggml.git\n"
-                "  2. Clone ggml to parent directory: cd .. && git clone https://github.com/ggerganov/ggml.git\n"
-                "  3. Set GGML_DIR to point to ggml source: cmake -DGGML_DIR=/path/to/ggml\n"
-                "  4. Let parent project provide ggml target"
+                "  1. Fetch the pinned submodule: git submodule update --init\n"
+                "  2. Set GGML_DIR to point to ggml source: cmake -DGGML_DIR=/path/to/ggml\n"
+                "  3. Let parent project provide ggml target"
             )
         endif()
         
@@ -80,6 +79,10 @@ target_include_directories(bs_roformer PRIVATE
 )
 
 target_link_libraries(bs_roformer PUBLIC ggml)
+# ggml-cpu is linked directly for the CPU backend API (thread count, custom ops)
+if(TARGET ggml-cpu)
+    target_link_libraries(bs_roformer PUBLIC ggml-cpu)
+endif()
 if(GGML_CUDA AND TARGET ggml-cuda)
     # Fix for CI: Link against CUDA stubs if the driver is not present
     # This prevents errors like "libcuda.so.1 needed by ... not found" during linking
