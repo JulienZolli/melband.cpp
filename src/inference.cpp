@@ -1,8 +1,10 @@
 #include "bs_roformer/inference.h"
+#include "bs_roformer/plan.h"
 #include "model.h"
 #include "utils.h"
 #include "stft.h"
 #include <iostream>
+#include <cmath>
 #include <complex>
 #include <algorithm>
 #include <cstring>
@@ -68,6 +70,89 @@ Inference::Inference(const std::string& model_path, const InferenceOptions& opti
     model_ = std::make_unique<BSRoformer>();
     model_->SetTileRows(options.tile_rows);
     model_->Initialize(model_path, options.n_threads, options.force_cpu);
+}
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Peaks above max_peak are scaled down to max_peak (normalize() of audio-separator).
+void NormalizePeak(std::vector<float>& x, float max_peak = 0.9f) {
+    float m = 0.0f;
+    for (float v : x) {
+        if (!std::isfinite(v)) throw std::runtime_error("audio contains NaN or infinite samples");
+        m = std::max(m, std::fabs(v));
+    }
+    if (m > max_peak) {
+        const float g = max_peak / m;
+        for (float& v : x) v *= g;
+    }
+}
+
+bsr::Plan PlanFor(long n, const SeparateOptions& o, int hop_length) {
+    const long window = o.window > 0 ? o.window : bsr::DefaultWindow(hop_length);
+    const long single_max = o.single_pass_max >= 0 ? o.single_pass_max : window;
+    return bsr::PlanPasses(n, window, std::max(1, o.overlap), single_max);
+}
+
+}  // namespace
+
+size_t Inference::CountPasses(long n_frames, const SeparateOptions& options) const {
+    return PlanFor(n_frames, options, model_->GetHopLength()).starts.size();
+}
+
+std::vector<std::vector<float>> Inference::Separate(const std::vector<float>& input_audio,
+                                                    const SeparateOptions& options,
+                                                    std::function<void(float)> progress_callback,
+                                                    CancelCallback cancel_callback) {
+    if (input_audio.size() % 2 != 0) throw std::invalid_argument("Separate: interleaved stereo input expected");
+    const long n = static_cast<long>(input_audio.size() / 2);
+    if (n == 0) throw std::invalid_argument("Separate: empty input");
+
+    std::vector<float> mix = input_audio;
+    if (options.normalize) NormalizePeak(mix);
+
+    const bsr::Plan plan = PlanFor(n, options, model_->GetHopLength());
+    const long size = plan.size;
+
+    // Hamming window of `size` points (numpy.hamming)
+    std::vector<float> win(static_cast<size_t>(size));
+    for (long i = 0; i < size; ++i)
+        win[i] = size > 1 ? static_cast<float>(0.54 - 0.46 * std::cos(2.0 * kPi * i / (size - 1))) : 1.0f;
+
+    std::vector<std::vector<float>> acc;
+    std::vector<float> wsum(static_cast<size_t>(n), 0.0f);
+    size_t done = 0;
+    for (long s : plan.starts) {
+        if (cancel_callback && cancel_callback()) throw std::runtime_error(kInferenceCancelledMessage);
+        const long k = std::min(size, n - s);
+        std::vector<float> part(mix.begin() + s * 2, mix.begin() + (s + k) * 2);
+        std::vector<std::vector<float>> stems = ProcessChunk(part);
+        if (stems.empty()) throw std::runtime_error("Separate: the model returned no stem");
+        if (acc.empty()) acc.assign(stems.size(), std::vector<float>(static_cast<size_t>(n) * 2, 0.0f));
+        for (size_t st = 0; st < stems.size(); ++st) {
+            const std::vector<float>& v = stems[st];
+            if (static_cast<long>(v.size()) < k * 2) throw std::runtime_error("Separate: the model returned a short stem");
+            float* a = acc[st].data();
+            for (long i = 0; i < k; ++i) {
+                a[(s + i) * 2] += v[i * 2] * win[i];
+                a[(s + i) * 2 + 1] += v[i * 2 + 1] * win[i];
+            }
+        }
+        for (long i = 0; i < k; ++i) wsum[s + i] += win[i];
+        if (progress_callback) progress_callback(static_cast<float>(++done) / plan.starts.size());
+    }
+    std::vector<float>().swap(mix);
+
+    for (std::vector<float>& a : acc) {
+        for (long i = 0; i < n; ++i) {
+            const float w = std::max(wsum[i], 1e-10f);
+            a[i * 2] /= w;
+            a[i * 2 + 1] /= w;
+        }
+        if (options.normalize) NormalizePeak(a);
+    }
+    return acc;
 }
 
 int Inference::GetDefaultChunkSize() const {
