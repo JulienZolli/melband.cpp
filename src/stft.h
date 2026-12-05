@@ -53,13 +53,14 @@ struct STFTBuffer {
     std::vector<float> padded_audio;
     
     void Resize(int n_fft, int padded_len = 0) {
-        if (fft_in.size() != n_fft) fft_in.resize(n_fft);
-        if (fft_out.size() != n_fft) fft_out.resize(n_fft);
-        if (fft_scratch.size() != n_fft) fft_scratch.resize(n_fft);
-        if (frame_in.size() != n_fft) frame_in.resize(n_fft);
-        if (frame_out.size() != n_fft) frame_out.resize(n_fft);
-        if (window_padded.size() != n_fft) window_padded.resize(n_fft);
-        if (padded_len > 0 && padded_audio.size() < padded_len) padded_audio.resize(padded_len);
+        const size_t n = static_cast<size_t>(n_fft);
+        if (fft_in.size() != n) fft_in.resize(n);
+        if (fft_out.size() != n) fft_out.resize(n);
+        if (fft_scratch.size() != n) fft_scratch.resize(n);
+        if (frame_in.size() != n) frame_in.resize(n);
+        if (frame_out.size() != n) frame_out.resize(n);
+        if (window_padded.size() != n) window_padded.resize(n);
+        if (padded_len > 0 && padded_audio.size() < static_cast<size_t>(padded_len)) padded_audio.resize(padded_len);
     }
 };
 

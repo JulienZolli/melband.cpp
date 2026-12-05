@@ -174,6 +174,8 @@ if(BSR_BUILD_CLI)
     
     if(MSVC)
         target_compile_options(bs_roformer-cli PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(bs_roformer-cli PRIVATE -Wall -Wextra)
     endif()
     
     bsr_copy_ggml_runtime_dlls(bs_roformer-cli)

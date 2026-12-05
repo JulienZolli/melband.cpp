@@ -196,7 +196,7 @@ TensorComparison compare_tensors(
     return result;
 }
 
-void print_comparison(const TensorComparison& cmp, bool verbose) {
+void print_comparison(const TensorComparison& cmp, bool /*verbose*/) {
     std::cout << "\n[Comparison] " << cmp.name << std::endl;
     
     // Print shapes

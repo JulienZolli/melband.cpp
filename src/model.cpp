@@ -220,8 +220,11 @@ void BSRoformer::LoadWeights(const std::string& path) {
             
             if (read_buf.size() < size) read_buf.resize(size);
             
-            fseek(file, (long)offset, SEEK_SET);
-            fread(read_buf.data(), 1, size, file);
+            if (fseek(file, (long)offset, SEEK_SET) != 0 || fread(read_buf.data(), 1, size, file) != size) {
+                fclose(file);
+                gguf_free(ctx_gguf);
+                throw std::runtime_error("Truncated GGUF file: cannot read tensor " + std::string(t->name));
+            }
             
             // Upload to backend
             ggml_backend_tensor_set(t, read_buf.data(), 0, size);

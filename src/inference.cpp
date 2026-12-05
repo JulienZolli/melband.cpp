@@ -474,7 +474,7 @@ void Inference::RunInference(std::shared_ptr<ChunkState> state) {
     // Prepare position data
     // Use cached vectors to avoid allocation
     int required_time_size = n_frames * n_bands;
-    if (graph->pos_time_data.size() != required_time_size) {
+    if (graph->pos_time_data.size() != static_cast<size_t>(required_time_size)) {
         graph->pos_time_data.resize(required_time_size);
         for(int i=0; i < required_time_size; ++i) graph->pos_time_data[i] = i % n_frames;
     }
@@ -485,7 +485,7 @@ void Inference::RunInference(std::shared_ptr<ChunkState> state) {
     // Wait, pos_freq_data[i] = i % n_bands. 
     // This is valid regardless of n_frames as long as size is correct.
     // But we should regenerate if size changes.
-    if (graph->pos_freq_data.size() != required_freq_size) {
+    if (graph->pos_freq_data.size() != static_cast<size_t>(required_freq_size)) {
         graph->pos_freq_data.resize(required_freq_size);
         for(int i=0; i < required_freq_size; ++i) graph->pos_freq_data[i] = i % n_bands;
     }
@@ -726,7 +726,7 @@ std::vector<std::vector<float>> Inference::ProcessOverlapAddPipelined(const std:
             int chk_idx = k * channels;
             
             for (int s = 0; s < num_stems; ++s) {
-                 if (s >= chunk_out_stems.size()) continue;
+                 if (static_cast<size_t>(s) >= chunk_out_stems.size()) continue;
                  // result[s] is huge, but we access linearly in this block
                  result[s][res_idx + 0] += chunk_out_stems[s][chk_idx + 0] * w;
                  result[s][res_idx + 1] += chunk_out_stems[s][chk_idx + 1] * w;
@@ -1024,7 +1024,7 @@ std::vector<std::vector<float>> Inference::ProcessOverlapAdd(const std::vector<f
             int chk_idx = k * channels;
             
             for (int s = 0; s < num_stems; ++s) {
-                 if (s >= chunk_out_stems.size()) continue;
+                 if (static_cast<size_t>(s) >= chunk_out_stems.size()) continue;
                  const auto& stem_chunk = chunk_out_stems[s];
                  result[s][res_idx + 0] += stem_chunk[chk_idx + 0] * w;
                  result[s][res_idx + 1] += stem_chunk[chk_idx + 1] * w;
