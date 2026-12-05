@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # portable x86-64 build: the AVX2 activations are picked at runtime
+          - { name: linux-x86_64-generic, os: ubuntu-24.04, flags: "-DGGML_NATIVE=OFF" }
+          # portable AVX2 binary
+          - { name: linux-x86_64-avx2, os: ubuntu-24.04, flags: "-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF" }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, flags: "-DGGML_NATIVE=OFF" }
+          - { name: macos-arm64, os: macos-15, flags: "" }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: true
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.flags }}
+      - name: Build
+        run: cmake --build build -j4 2>&1 | tee build.log
+      - name: No warnings in this project's sources
+        shell: bash
+        run: "! grep 'warning:' build.log | grep -v '/ggml/'"
+      - name: Unit tests
+        run: ctest --test-dir build -L unit --output-on-failure
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: python3 -m py_compile scripts/convert_melband.py scripts/fetch_checkpoint.py
