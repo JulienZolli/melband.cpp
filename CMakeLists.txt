@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(bs_roformer_cpp VERSION 1.0.0 LANGUAGES CXX)
+project(melband_cpp VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -168,24 +168,24 @@ endfunction()
 #================================================
 
 if(BSR_BUILD_CLI)
-    # audio.cpp implements AudioFile utilities (using dr_wav)
-    add_executable(bs_roformer-cli 
+    # melband: the command-line separator; audio.cpp implements the WAV I/O (dr_wav)
+    add_executable(melband 
         cli/main.cpp 
         src/audio.cpp
     )
-    target_link_libraries(bs_roformer-cli PRIVATE bs_roformer)
-    target_include_directories(bs_roformer-cli PRIVATE 
+    target_link_libraries(melband PRIVATE bs_roformer)
+    target_include_directories(melband PRIVATE 
         src 
         third_party
     )
     
     if(MSVC)
-        target_compile_options(bs_roformer-cli PRIVATE /W3 /utf-8)
+        target_compile_options(melband PRIVATE /W3 /utf-8)
     else()
-        target_compile_options(bs_roformer-cli PRIVATE -Wall -Wextra)
+        target_compile_options(melband PRIVATE -Wall -Wextra)
     endif()
     
-    bsr_copy_ggml_runtime_dlls(bs_roformer-cli)
+    bsr_copy_ggml_runtime_dlls(melband)
 endif()
 
 #================================================

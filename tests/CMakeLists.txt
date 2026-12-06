@@ -1,5 +1,5 @@
 # tests/CMakeLists.txt
-# Test suite for BSRoformer
+# Test suite for melband.cpp
 
 #================================================
 # Test Infrastructure
@@ -51,3 +51,11 @@ add_test(NAME test_audio COMMAND test_audio)
 bsr_copy_ggml_runtime_dlls(test_audio)
 bsr_add_test(test_component_stft)
 set_tests_properties(test_audio test_component_stft PROPERTIES LABELS unit)
+
+# The command-line tool starts and rejects bad arguments (no model needed)
+if(TARGET melband)
+    add_test(NAME melband_help COMMAND melband --help)
+    add_test(NAME melband_bad_option COMMAND melband model.gguf in.wav out.wav --no-such-option)
+    set_tests_properties(melband_bad_option PROPERTIES WILL_FAIL TRUE)
+    set_tests_properties(melband_help melband_bad_option PROPERTIES LABELS unit)
+endif()
